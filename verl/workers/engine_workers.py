@@ -445,6 +445,8 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         self.config = config
         self.distillation_config = distillation_config
         self.distillation_enabled = is_distillation_enabled(distillation_config)
+        self.privileged_ema_rate = kwargs.get("privileged_ema_rate")
+        self.privileged_ema = None
         self.role = role
         self.actor: TrainingWorker = None
         self.ref: TrainingWorker = None
@@ -517,13 +519,19 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             ref_config.model_config = deepcopy(model_config)
             ref_config.model_config.mtp = MtpConfig(enable=False)
 
+            ref_checkpoint = ref_config.checkpoint
+            if self.privileged_ema_rate is not None:
+                from verl.trainer.config import CheckpointConfig
+
+                ref_checkpoint = CheckpointConfig(save_contents=["model"], load_contents=["model"])
+
             # construct TrainingWorkerConfig
             ref_training_config = TrainingWorkerConfig(
                 model_type=ref_config.model_config.get("model_type", "language_model"),
                 model_config=ref_config.model_config,
                 engine_config=ref_config.engine,
                 optimizer_config=ref_config.optim,
-                checkpoint_config=ref_config.checkpoint,
+                checkpoint_config=ref_checkpoint,
             )
 
             # assign engine configs
@@ -587,6 +595,11 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             self.actor.set_loss_fn(self.loss_fn)
             self.set_dispatch_collect(mesh_name="actor", **self.actor.get_dispatch_collect())
 
+            if self.privileged_ema_rate is not None:
+                from verl.workers.privileged_ema import PrivilegedEMA
+
+                self.privileged_ema = PrivilegedEMA(self.actor.engine, self.ref, self.privileged_ema_rate)
+
         # 3. build rollout engine
         if "rollout" in self.role:
             rollout_config: RolloutConfig = omega_conf_to_dataclass(self.config.rollout)
@@ -639,6 +652,14 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         return output.cpu() if output is not None else None
 
     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="actor"))
+    @DistProfiler.annotate(color="olive", role="lora_ema_compute_log_prob")
+    @_with_routing_replay_flag(enabled=False)
+    def compute_lora_ema_log_prob(self, data: TensorDict) -> TensorDict:
+        with self.privileged_ema.lora.teacher_weights():
+            output = self.actor.infer_batch(data)
+        return output.cpu() if output is not None else None
+
+    @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="actor"))
     @DistProfiler.annotate(color="blue", role="actor_compute_log_prob")
     @_with_routing_replay_flag(enabled=True)
     def compute_log_prob(self, data: TensorDict) -> TensorDict:
@@ -651,17 +672,25 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     @_with_routing_replay_flag(enabled=True)
     def update_actor(self, data: TensorDict) -> TensorDict:
         output = self.actor.train_mini_batch(data=data)
+        if self.privileged_ema is not None:
+            elapsed = self.privileged_ema.update()
+            if output is not None:
+                tu.get(output, "metrics")["ema_update_s"] = [elapsed]
         return output.cpu() if output is not None else None
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def load_checkpoint(self, local_path, hdfs_path=None, del_local_after_load=False):
         assert "actor" in self.role, "load_checkpoint only support actor role"
         self.actor.load_checkpoint(local_path, hdfs_path, del_local_after_load)
+        if self.privileged_ema is not None:
+            self.privileged_ema.load_checkpoint(local_path)
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def save_checkpoint(self, local_path, hdfs_path=None, global_step=0, max_ckpt_to_keep=None):
         assert "actor" in self.role, "save_checkpoint only support actor role"
         self.actor.save_checkpoint(local_path, hdfs_path, global_step, max_ckpt_to_keep)
+        if self.privileged_ema is not None:
+            self.privileged_ema.save_checkpoint(local_path, hdfs_path, global_step, max_ckpt_to_keep)
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL, blocking=False)
     async def update_weights(self, global_steps: int = None, mode: str = "auto"):

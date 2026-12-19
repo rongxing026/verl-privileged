@@ -331,6 +331,119 @@ def compute_grpo_outcome_advantage(
     return scores, scores
 
 
+
+@torch.no_grad()
+def compute_privileged_credit(
+    old_log_probs: torch.Tensor,
+    log_probs_with_privileged_info: torch.Tensor,
+) -> torch.Tensor:
+    """Compute token-level credit for the same sampled response under two prompts.
+
+    Both scores use the same temperature and response token IDs. The privileged score
+    may come from the EMA teacher instead of the old actor.
+
+    Args:
+        old_log_probs: Original log probabilities of shape (bs, response_length).
+        log_probs_with_privileged_info: Privileged log probabilities of shape (bs, response_length).
+
+    Returns:
+        Log-probability differences of shape (bs, response_length).
+    """
+    return log_probs_with_privileged_info - old_log_probs
+    # return log_probs_with_privileged_info.float() - old_log_probs.float()
+
+
+# def clip_privileged_adjustment(base: torch.Tensor, adjustment: torch.Tensor) -> torch.Tensor:
+#     """Apply CPO Eq. (8) to weighted credit. Only opposing updates are limited."""
+#     bound = -0.5 * base
+#     return torch.where(
+#         base > 0,
+#         torch.maximum(adjustment, bound),
+#         torch.where(base < 0, torch.minimum(adjustment, bound), adjustment),
+#     )
+def clip_privileged_adjustment(
+    base: torch.Tensor,
+    adjustment: torch.Tensor,
+) -> torch.Tensor:
+    """Limit weighted credit to half the magnitude of GRPO advantages."""
+    bound = 0.5 * base.abs()
+    return torch.clamp(adjustment, min=-bound, max=bound)
+
+def clip_privileged_adjustment_relative(
+    base: torch.Tensor,
+    adjustment: torch.Tensor,
+    ratio: float = 0.5,
+) -> torch.Tensor:
+    """Limit privileged adjustments relative to GRPO advantage magnitude."""
+    if ratio < 0:
+        raise ValueError("ratio must be non-negative")
+
+    bound = ratio * base.abs()
+    return torch.clamp(adjustment, min=-bound, max=bound)
+
+    
+@register_adv_est("privileged_info_grpo")
+@torch.no_grad()
+def compute_privileged_grpo_advantage(
+    token_level_rewards: torch.Tensor,
+    response_mask: torch.Tensor,
+    index: np.ndarray,
+    old_log_probs: torch.Tensor,
+    log_probs_with_privileged_info: torch.Tensor,
+    mask_with_privileged_info: torch.Tensor,
+    coef: float | torch.Tensor,
+    norm_adv_by_std_in_grpo: bool = True,
+    config: Optional[AlgoConfig] = None,
+    is_clip: bool = False,
+    clip_mode: str = "opposing",
+    clip_ratio: float = 0.5,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Adjust GRPO advantages using token-level privileged credit.
+
+    Args:
+        token_level_rewards: Token rewards of shape (bs, response_length).
+        response_mask: Valid response token mask of shape (bs, response_length).
+        index: Group identifiers of shape (bs,).
+        old_log_probs: Original log probabilities of shape (bs, response_length).
+        log_probs_with_privileged_info: Privileged log probabilities of shape (bs, response_length).
+        mask_with_privileged_info: Boolean mask of shape (bs,) indicating usable privileged information.
+        coef: Shared credit weight or per-response weights of shape (bs, 1).
+        is_clip: Cap opposing adjustments at half the magnitude of nonzero GRPO advantages.
+        norm_adv_by_std_in_grpo: Whether to normalize advantages by the group standard deviation.
+        config: Algorithm configuration passed to the original GRPO estimator.
+
+    Returns:
+        Adjusted advantages and original GRPO returns, both of shape (bs, response_length).
+    """
+    grpo_advantages, returns = compute_grpo_outcome_advantage(
+        token_level_rewards=token_level_rewards,
+        response_mask=response_mask,
+        index=index,
+        norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
+        config=config,
+    )
+
+    credit = compute_privileged_credit(old_log_probs, log_probs_with_privileged_info)
+    valid_mask = response_mask.bool() & mask_with_privileged_info.unsqueeze(-1)
+    adjustment = coef * torch.where(valid_mask, credit, 0.0)
+    if is_clip:
+        if clip_mode == "opposing":
+            adjustment = clip_privileged_adjustment(
+                grpo_advantages, adjustment
+            )
+        elif clip_mode == "relative":
+            adjustment = clip_privileged_adjustment_relative(
+                grpo_advantages, adjustment, clip_ratio
+            )
+        else:
+            raise ValueError(f"Unknown clip_mode: {clip_mode}")
+
+    # GRPO returns share storage with the original advantages.
+    advantages = grpo_advantages + adjustment
+    return advantages, returns
+
+
+
 @register_adv_est(AdvantageEstimator.GRPO_VECTORIZED)
 def compute_grpo_vectorized_outcome_advantage(
     token_level_rewards: torch.Tensor,

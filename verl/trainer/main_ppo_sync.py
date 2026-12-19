@@ -26,6 +26,7 @@ import json
 import logging
 import math
 import os
+import re
 import threading
 import time
 import uuid
@@ -80,11 +81,13 @@ from verl.trainer.ppo.metric_utils import (
     process_validation_metrics,
 )
 from verl.trainer.ppo.padding_utils import upsample_batch_to_divisible_size
+from verl.trainer.ppo.privileged_metrics import compute_privileged_info_metrics, compute_privileged_metrics
 from verl.trainer.ppo.ray_trainer import apply_kl_penalty, compute_advantage, compute_spec_decode_metrics
 from verl.trainer.ppo.rollout_corr_helper import compute_rollout_correction_and_add_to_batch
 from verl.trainer.ppo.utils import Role, WorkerType, need_critic, need_reference_policy, need_teacher_policy
 from verl.utils import hf_processor, hf_tokenizer
 from verl.utils import tensordict_utils as tu
+from verl.utils.chat_template import apply_chat_template
 from verl.utils.checkpoint.checkpoint_manager import find_latest_ckpt_path
 from verl.utils.config import omega_conf_to_dataclass, validate_config
 from verl.utils.dataset.rl_dataset import collate_fn
@@ -98,6 +101,7 @@ from verl.utils.py_functional import rename_dict
 from verl.utils.ray_utils import auto_await
 from verl.utils.seqlen_balancing import calculate_workload, get_seqlen_balanced_partitions, log_seqlen_unbalance
 from verl.utils.tensordict_utils import list_of_dict_to_tensordict
+from verl.utils.tokenizer import normalize_token_ids
 from verl.utils.tracking import Tracking, ValidationGenerationsLogger
 from verl.workers.config import CriticConfig, DistillationConfig
 from verl.workers.engine_workers import ActorRolloutRefWorker, TrainingWorker, TrainingWorkerConfig
@@ -119,6 +123,22 @@ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
 # ======================================= USER SECTION BEGIN =======================================
 
 
+def _ref_in_actor(config: DictConfig) -> bool:
+    model = config.actor_rollout_ref.model
+    return (
+        model.get("lora", {}).get("rank", 0) > 0
+        or model.get("lora_rank", 0) > 0
+        or model.get("lora_adapter_path") is not None
+    )
+
+
+def use_privileged_ema(config: DictConfig) -> bool:
+    return (
+        config.algorithm.adv_estimator == "privileged_info_grpo"
+        and config.get("privileged", {}).get("use_ema", False)
+    )
+
+
 def compute_advantage_for_multi_trajectories(
     data: DataProto,
     batch_keys: list[str],
@@ -128,6 +148,10 @@ def compute_advantage_for_multi_trajectories(
     num_repeat: int = 1,
     norm_adv_by_std_in_grpo: bool = True,
     config: Any = None,
+    privileged_coef: float | torch.Tensor | None = None,
+    privileged_is_clip: bool = False,
+    privileged_clip_mode: str = "opposing",  # 新增
+    privileged_clip_ratio: float = 0.5, 
 ) -> DataProto:
     """Compute GRPO advantages from each session's final output. For non-GRPO
     estimators, such as GAE, are delegated to the original compute_advantage() unchanged.
@@ -147,6 +171,10 @@ def compute_advantage_for_multi_trajectories(
             num_repeat=num_repeat,
             norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
             config=config,
+            privileged_coef=privileged_coef,
+            privileged_is_clip=privileged_is_clip,
+            privileged_clip_mode=privileged_clip_mode,  # 新增
+            privileged_clip_ratio=privileged_clip_ratio, 
         )
 
     # final session of each agent loop: {uid}_{session_id} => (index, row_index)
@@ -514,10 +542,15 @@ class PPOTrainer:
         resource_pool_manager: ResourcePoolManager,
     ):
         self.config = config
+        if config.algorithm.adv_estimator == "privileged_info_grpo" and OmegaConf.select(
+            config, "algorithm.rollout_correction.bypass_mode"
+        ):
+            raise ValueError("privileged_info_grpo requires actor-recomputed old_log_probs. Set bypass_mode=False.")
         self.role_worker_mapping = role_worker_mapping
         self.resource_pool_manager = resource_pool_manager
         self.use_critic = need_critic(self.config)
         self.use_reference_policy = need_reference_policy(self.config)
+        self.use_ema = use_privileged_ema(self.config)
         self.use_teacher_policy = need_teacher_policy(self.config)
         self.replay_buffer = ReplayBuffer()
         if self.config.algorithm.use_kl_in_reward:
@@ -614,6 +647,7 @@ class PPOTrainer:
             config=self.config.actor_rollout_ref,
             distillation_config=self.config.get("distillation"),
             role=str(actor_role),
+            privileged_ema_rate=self.config.privileged.teacher_update_rate if self.use_ema else None,
         )
         self.resource_pool_to_cls[actor_rollout_resource_pool][str(actor_role)] = actor_rollout_cls
 
@@ -677,12 +711,14 @@ class PPOTrainer:
         logger.info("actor and ref model engine initialized")
 
         # if ref_in_actor is True, the reference policy will be actor without lora applied
-        lora_rank = self.config.actor_rollout_ref.model.get("lora", {}).get("rank", 0)
-        if lora_rank <= 0:
-            lora_rank = self.config.actor_rollout_ref.model.get("lora_rank", 0)
-        self.ref_in_actor = lora_rank > 0 or self.config.actor_rollout_ref.model.get("lora_adapter_path") is not None
+        self.ref_in_actor = _ref_in_actor(self.config)
+        # if self.use_reference_policy:
+        #     self.ref_policy_wg = all_wg[str(Role.ActorRolloutRef)]
         if self.use_reference_policy:
-            self.ref_policy_wg = all_wg[str(Role.ActorRolloutRef)]
+            if self.ref_in_actor:
+                self.ref_policy_wg = self.actor_rollout_wg
+            else:
+                self.ref_policy_wg = all_wg[str(Role.ActorRolloutRef)]
 
         # 7. initialize reward loop manager
         resource_pool = (
@@ -1299,6 +1335,186 @@ class PPOTrainer:
         metrics.update(global_balance_stats)
         return batch
 
+    @staticmethod
+    def _collect_solutions_by_uid(data: TensorDict) -> dict[str, list[int]]:
+        """Group successful rows by UID using binary outcome rewards before KL."""
+        uids = data.get("uid").tolist()
+        scores = data["rm_scores"].sum(dim=1).tolist()
+        success_by_uid = defaultdict(list)
+        for i, uid in enumerate(uids):
+            if scores[i] == 1.0:
+                success_by_uid[uid].append(i)
+        return success_by_uid
+
+    @staticmethod
+    def _remove_thinking_trace(text: str) -> str:
+        """Remove complete thinking blocks from a reference solution."""
+        return re.sub(r"<think>.*?</think>\s*", "", text, flags=re.DOTALL).strip()
+
+    def _get_solution(
+        self,
+        idx: int,
+        success_by_uid: dict[str, list[int]],
+        uids: list[str],
+        response_texts: dict[int, str],
+        remove_thinking_from_demonstration: bool = False,
+    ) -> str | None:
+        """Select the first successful peer in batch order, excluding the current row."""
+        candidates = success_by_uid.get(uids[idx], [])
+        solution_idx = next((i for i in candidates if i != idx), None)
+        if solution_idx is None:
+            return None
+
+        solution = response_texts[solution_idx]
+        if remove_thinking_from_demonstration:
+            solution = self._remove_thinking_trace(solution)
+        return solution.strip() or None
+
+    def _build_privileged_info(self, data: TensorDict, source: str) -> list[str | None]:
+        """Collect one optional reference per row, ignoring synthetic padding responses."""
+        response_masks = data["response_mask"].unbind()
+        if source == "answer":
+            values = [row.get("ground_truth") for row in data.get("reward_model").tolist()]
+        elif source == "solution":
+            uids = data.get("uid").tolist()
+            responses = data["responses"].unbind()
+            success_by_uid = self._collect_solutions_by_uid(data)
+
+            # Decode only the successful responses, once per candidate.
+            response_texts = {}
+            for indices in success_by_uid.values():
+                for idx in indices:
+                    ids = responses[idx][response_masks[idx].bool()]
+                    response_texts[idx] = self.tokenizer.decode(ids.tolist(), skip_special_tokens=True)
+
+            remove_thinking = self.config.privileged.remove_thinking_from_demonstration
+            values = [
+                self._get_solution(i, success_by_uid, uids, response_texts, remove_thinking) for i in range(len(data))
+            ]
+        elif source == "expert_trajectory":
+            values = [row.get("expert_trajectory") for row in data.get("extra_info").tolist()]
+        else:
+            raise ValueError(f"Unknown privileged source: {source}")
+
+        return [
+            (str(value).strip() or None) if value is not None and mask.any() else None
+            for value, mask in zip(values, response_masks, strict=True)
+        ]
+
+    def _build_privileged_batch(
+        self, data: TensorDict, privileged_info: list[str | None]
+    ) -> tuple[TensorDict | None, torch.Tensor]:
+        """Build a separate jagged scoring batch for single-turn math responses.
+
+        Args:
+            data: Rollout fields in TransferQueue batch order, including raw_prompt and extra_info.
+            privileged_info: Reference texts in the same order, or None for unavailable rows.
+
+        Returns:
+            Scoring inputs or None if the entire batch is ineligible, and a boolean mask of shape (bs,).
+        """
+        info_mask = torch.tensor([info is not None for info in privileged_info], dtype=torch.bool)
+        if not info_mask.any():
+            return None, info_mask
+
+        cfg = self.config.privileged
+        raw_prompts = data.get("raw_prompt").tolist()
+        extra_infos = data.get("extra_info").tolist()
+        template_kwargs = self.config.data.get("apply_chat_template_kwargs") or {}
+
+        def _build_privileged_message(i: int, info: str) -> list[dict]:
+            messages = list(raw_prompts[i])
+            user = messages[-1]
+            question = extra_infos[i]["question"].strip()
+            prompt = user["content"].strip()
+            if not question or not prompt.startswith(question):
+                raise ValueError(f"raw_prompt does not start with extra_info.question at row {i}")
+
+            if cfg.source == "answer":
+                reference = cfg.answer_template.format(answer=info)
+            else:
+                reference = cfg.solution_template.format(solution=info)
+            content = cfg.prompt_template.format(question=question, privileged_info=reference)
+            messages[-1] = {**user, "content": content}
+            return messages
+
+        # Reuse the original prompt IDs when a reference is missing or too long.
+        prompts = list(data["prompts"].unbind())
+        for i, info in enumerate(privileged_info):
+            if info is None:
+                continue
+            tokens = apply_chat_template(
+                self.tokenizer,
+                _build_privileged_message(i, info),
+                tokenize=True,
+                add_generation_prompt=True,
+                **template_kwargs,
+            )
+            ids = normalize_token_ids(tokens)
+            if len(ids) > cfg.max_prompt_length:
+                info_mask[i] = False
+                continue
+            prompts[i] = prompts[i].new_tensor(ids)
+
+        if not info_mask.any():
+            return None, info_mask
+
+        responses = data["responses"].unbind()
+        input_ids = [torch.cat([p, r]) for p, r in zip(prompts, responses, strict=True)]
+        position_ids = [torch.arange(ids.numel(), dtype=torch.long, device=ids.device) for ids in input_ids]
+        privileged_batch = TensorDict(
+            {
+                "input_ids": torch.nested.as_nested_tensor(input_ids, layout=torch.jagged),
+                "position_ids": torch.nested.as_nested_tensor(position_ids, layout=torch.jagged),
+                "response_mask": data["response_mask"],
+                "loss_mask": data["response_mask"],
+            },
+            batch_size=[len(data)],
+        )
+        return privileged_batch, info_mask
+
+    def _compute_privileged_log_prob(
+        self, batch: KVBatchMeta, metrics: dict, timing_raw: dict | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Score the original responses under privileged prompts without changing the training batch."""
+        source = self.config.privileged.source
+        fields = ["raw_prompt", "extra_info", "prompts", "responses", "response_mask", "old_log_probs"]
+        if source == "solution":
+            fields.extend(["uid", "rm_scores"])
+        elif source == "answer":
+            fields.append("reward_model")
+        data = tq.kv_batch_get(keys=batch.keys, partition_id=batch.partition_id, select_fields=fields)
+
+        enabled = self.config.privileged.get("metrics", {}).get("enable", True)
+        if timing_raw is None or not enabled:
+            timing_raw = {}
+        with marked_timer("privileged_info", timing_raw):
+            info = self._build_privileged_info(data, source)
+        with marked_timer("privileged_batch", timing_raw):
+            privileged_batch, mask = self._build_privileged_batch(data, info)
+        if enabled:
+            with marked_timer("privileged_metrics", timing_raw):
+                metrics.update(compute_privileged_info_metrics(data, info, privileged_batch, mask, batch.tags))
+        if privileged_batch is None:
+            timing_raw["privileged_log_prob"] = 0.0
+            return data["old_log_probs"].to_padded_tensor(0.0), mask
+
+        tu.assign_non_tensor(
+            privileged_batch,
+            calculate_entropy=False,
+            compute_loss=False,
+            temperature=self.config.actor_rollout_ref.rollout.temperature,
+        )
+        with marked_timer("privileged_log_prob", timing_raw):
+            if self.use_ema and self.ref_in_actor:
+                output = self.actor_rollout_wg.compute_lora_ema_log_prob(privileged_batch)
+            elif self.use_ema:
+                output = self.actor_rollout_wg.compute_ref_log_prob(privileged_batch)
+            else:
+                output = self.actor_rollout_wg.compute_log_prob(privileged_batch)
+            log_probs = response_from_nested(tu.get(output, "log_probs"), privileged_batch["response_mask"])
+            return log_probs.to_padded_tensor(0.0), mask
+
     def _compute_old_log_prob(self, batch: KVBatchMeta, metrics: dict) -> KVBatchMeta:
         """Compute the old log prob of the batch."""
         # Operating Mode Selection:
@@ -1402,8 +1618,14 @@ class PPOTrainer:
 
         return batch
 
-    def _compute_advantage(self, batch: KVBatchMeta, metrics: dict) -> KVBatchMeta:
-        """Compute the advantage of the batch."""
+    def _compute_advantage(
+        self,
+        batch: KVBatchMeta,
+        metrics: dict,
+        privileged: tuple[torch.Tensor, torch.Tensor] | None = None,
+        timing_raw: dict | None = None,
+    ) -> KVBatchMeta:
+        """Compute advantages with optional padded privileged log probabilities [B, T] and row mask [B]."""
         fields = ["uid", "response_mask", "rm_scores", "rollout_log_probs", "old_log_probs", "ref_log_prob", "values"]
         if self.config.algorithm.adv_estimator == core_algos.AdvantageEstimator.REMAX:
             fields.append("reward_baselines")
@@ -1436,6 +1658,31 @@ class PPOTrainer:
             metrics.update(is_metrics)
 
         # 3. compute advantages
+        privileged_coef = None
+        privileged_is_clip = False
+        privileged_clip_mode = "opposing"  # 新增
+        privileged_clip_ratio = 0.5        # 新增
+        
+        if self.config.algorithm.adv_estimator == "privileged_info_grpo":
+            if privileged is None:
+                raise ValueError("privileged_info_grpo requires privileged log probabilities and a row mask")
+        
+            data.batch["log_probs_with_privileged_info"], data.batch["mask_with_privileged_info"] = privileged
+        
+            cfg = self.config.privileged
+            privileged_is_clip = cfg.get("is_clip", False)
+            privileged_clip_mode = cfg.get("clip_mode", "opposing")  # 新增
+            privileged_clip_ratio = cfg.get("clip_ratio", 0.5)      # 新增
+        
+            correct_coef = cfg.get("coef_correct", cfg.coef)
+            incorrect_coef = cfg.get("coef_incorrect", cfg.coef)
+        
+            if correct_coef == incorrect_coef:
+                privileged_coef = correct_coef
+            else:
+                correct = data.batch["token_level_scores"].sum(dim=-1, keepdim=True) == 1.0
+                privileged_coef = torch.where(correct, float(correct_coef), float(incorrect_coef))
+
         data = compute_advantage_for_multi_trajectories(
             data,
             batch_keys=batch.keys,
@@ -1445,7 +1692,22 @@ class PPOTrainer:
             num_repeat=self.config.actor_rollout_ref.rollout.n,
             norm_adv_by_std_in_grpo=self.config.algorithm.get("norm_adv_by_std_in_grpo", True),
             config=self.config.algorithm,
+            privileged_coef=privileged_coef,
+            privileged_is_clip=privileged_is_clip,
+            privileged_clip_mode=privileged_clip_mode,    # 新增
+            privileged_clip_ratio=privileged_clip_ratio,
         )
+
+        cfg = self.config.get("privileged", {}).get("metrics", {})
+        baseline = self.config.algorithm.adv_estimator == core_algos.AdvantageEstimator.GRPO
+        collect_groups = baseline and cfg.get("group", False)
+        if cfg.get("enable", privileged is not None) and (privileged is not None or collect_groups):
+            with marked_timer("privileged_metrics", timing_raw if timing_raw is not None else {}):
+                metrics.update(
+                    compute_privileged_metrics(
+                        data, batch.tags, cfg, self.global_steps, privileged_coef, is_clip=privileged_is_clip
+                    )
+                )
 
         # 4. write nested advantages and returns back to TransferQueue
         fields = ["advantages", "returns"]
@@ -1515,6 +1777,8 @@ class PPOTrainer:
         output = rename_dict(output["metrics"], "actor/")
         output["perf/mfu/actor"] = output.pop("actor/mfu")
         actor_metrics = reduce_metrics(output)
+        if self.use_ema:
+            metrics["timing_s/ema_update"] = actor_metrics.pop("actor/ema_update_s")
         metrics.update(actor_metrics)
 
         return batch
@@ -1736,9 +2000,14 @@ class PPOTrainer:
             with marked_timer("values", timing_raw, color="cyan"):
                 batch = self._compute_values(batch, metrics=metrics)
 
+        privileged = None
+        if self.config.algorithm.adv_estimator == "privileged_info_grpo":
+            with marked_timer("privileged_total", timing_raw):
+                privileged = self._compute_privileged_log_prob(batch, metrics, timing_raw)
+
         # 8. compute advantage and return
         with marked_timer("adv", timing_raw, color="brown"):
-            batch = self._compute_advantage(batch, metrics=metrics)
+            batch = self._compute_advantage(batch, metrics=metrics, privileged=privileged, timing_raw=timing_raw)
 
         # 9. [OPTIONAL] update critic
         if self.use_critic:
@@ -1763,12 +2032,23 @@ class TaskRunner:
 
     def add_actor_rollout_worker(self, config):
         """Add actor rollout worker to mapping."""
-        lora_rank = config.actor_rollout_ref.model.get("lora", {}).get("rank", 0)
-        if lora_rank <= 0:
-            lora_rank = config.actor_rollout_ref.model.get("lora_rank", 0)
-        ref_in_actor = lora_rank > 0 or config.actor_rollout_ref.model.get("lora_adapter_path") is not None
+        ref_in_actor = _ref_in_actor(config)
 
-        role = Role.ActorRolloutRef if need_reference_policy(config) and not ref_in_actor else Role.ActorRollout
+        use_ema = use_privileged_ema(config)
+        if use_ema:
+            if need_reference_policy(config):
+                raise ValueError("Privileged EMA requires use_kl_loss=False and use_kl_in_reward=False.")
+            cfg = config.actor_rollout_ref
+            if ref_in_actor and cfg.model.get("lora_rank", 0) <= 0:
+                raise ValueError("FSDP2 LoRA requires a positive actor_rollout_ref.model.lora_rank.")
+            if cfg.actor.strategy != "fsdp2" or (not ref_in_actor and cfg.ref.strategy != "fsdp2"):
+                raise ValueError("Privileged EMA requires FSDP2 for the actor and any separate ref.")
+            if not 0 < config.privileged.teacher_update_rate <= 1:
+                raise ValueError("privileged.teacher_update_rate must be in (0, 1].")
+
+        # LoRA shares the actor's frozen base. Only full-parameter EMA needs a ref worker.
+        need_ref = (use_ema or need_reference_policy(config)) and not ref_in_actor
+        role = Role.ActorRolloutRef if need_ref else Role.ActorRollout
         self.role_worker_mapping[role] = ray.remote(ActorRolloutRefWorker)
         self.mapping[role] = "global_pool"
 
@@ -1855,7 +2135,8 @@ def main(config):
     # validate config
     validate_config(
         config=config,
-        use_reference_policy=need_reference_policy(config),
+        use_reference_policy=need_reference_policy(config)
+        or (use_privileged_ema(config) and not _ref_in_actor(config)),
         use_critic=need_critic(config),
     )
 

@@ -190,6 +190,10 @@ def compute_advantage(
     num_repeat: int = 1,
     norm_adv_by_std_in_grpo: bool = True,
     config: Optional[AlgoConfig] = None,
+    privileged_coef: float | torch.Tensor | None = None,
+    privileged_is_clip: bool = False,
+    privileged_clip_mode: str = "opposing",  # 新增
+    privileged_clip_ratio: float = 0.5, 
 ) -> DataProto:
     """Compute advantage estimates for policy optimization.
 
@@ -205,6 +209,8 @@ def compute_advantage(
         norm_adv_by_std_in_grpo (bool, optional): Whether to normalize advantages by standard deviation in
             GRPO. Defaults to True.
         config (dict, optional): Configuration dictionary for algorithm settings. Defaults to None.
+        privileged_coef: Shared or per-response credit weight required by privileged_info_grpo.
+        privileged_is_clip: Apply one-sided clipping to weighted privileged credit.
 
     Returns:
         DataProto: The updated data with computed advantages and returns.
@@ -255,6 +261,23 @@ def compute_advantage(
             adv_kwargs["index"] = data.non_tensor_batch["uid"]
         if "reward_baselines" in data.batch:  # optional
             adv_kwargs["reward_baselines"] = data.batch["reward_baselines"]
+
+        
+        if adv_estimator == "privileged_info_grpo":
+            if privileged_coef is None:
+                raise ValueError("privileged_info_grpo requires privileged.coef")
+            adv_kwargs.update(
+                old_log_probs=data.batch["old_log_probs"],
+                log_probs_with_privileged_info=data.batch["log_probs_with_privileged_info"],
+                mask_with_privileged_info=data.batch["mask_with_privileged_info"],
+                coef=privileged_coef,
+                is_clip=privileged_is_clip,
+                clip_mode=privileged_clip_mode,
+                clip_ratio=privileged_clip_ratio,
+                norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
+            )
+
+        
         # GDPO: pass raw data for per-dimension reward extraction
         if adv_estimator in (AdvantageEstimator.GDPO, "gdpo"):
             adv_kwargs["non_tensor_batch"] = data.non_tensor_batch

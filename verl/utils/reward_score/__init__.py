@@ -45,6 +45,19 @@ def default_compute_score(
         from . import gsm8k
 
         res = gsm8k.compute_score(solution_str, ground_truth)
+        
+    elif data_source in ["AIME24", "AIME25","MATH-500", "Minerva", "Olympiad-Bench",]:
+        from . import math_reward
+        res = math_reward.compute_score(solution_str, ground_truth)
+    elif data_source in ["AMC23"]:
+        from verl.utils.reward_score.prime_math import compute_score as prime_math_compute_score
+        is_correct,format_correctness, extracted_model_output = prime_math_compute_score(response, ground_truth)
+        res = float(is_correct)
+        
+    elif data_source in ["lighteval/MATH", "DigitalLearningGmbH/MATH-lighteval", "HuggingFaceH4/MATH-500"] or data_source in ["MATH-500", "simplelr_qwen"]:
+            from . import math_reward
+            res = math_reward.compute_score(solution_str, ground_truth)
+
     elif data_source in ["lighteval/MATH", "DigitalLearningGmbH/MATH-lighteval", "HuggingFaceH4/MATH-500"]:
         from . import math_reward
 

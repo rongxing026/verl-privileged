@@ -1,0 +1,59 @@
+defaults:
+  - ppo_trainer
+  - _self_
+
+algorithm:
+  adv_estimator: privileged_info_grpo
+
+privileged:
+  # Select answer, solution, or expert_trajectory.
+  source: solution
+
+  # FSDP2 EMA uses the ref for full tuning or shared-base LoRA shards for lora_rank > 0.
+  # Keep both KL options off.
+  use_ema: false
+  teacher_update_rate: 0.01
+
+  coef: 0.1
+
+  # Both outcome weights follow coef unless overridden individually.
+  coef_correct: ${privileged.coef}
+  coef_incorrect: ${privileged.coef}
+
+  # CPO Eq. (8). Limit opposing adjustments to half the original advantage magnitude.
+  # Zero advantages and adjustments in the same direction remain unrestricted.
+  is_clip: true
+  clip_mode: opposing
+  clip_ratio: 0.5
+
+  max_prompt_length: 10240
+  
+
+  # Strip complete thinking blocks from peer demonstrations only.
+  remove_thinking_from_demonstration: false
+
+  prompt_template: |-
+    {question}
+
+    {privileged_info}
+
+    Correctly solve the original question.
+
+  answer_template: |-
+    Correct answer:
+    {answer}
+
+  solution_template: |-
+    Correct solution:
+    {solution}
+
+  # Set enable=false to disable detailed metrics. With algorithm.adv_estimator=grpo,
+  # group statistics alone can be collected for the baseline.
+  metrics:
+    enable: true
+    group: true
+    outcome: true
+    trajectory: true
+    debug: true
+    # Quantiles and top absolute credit shares. Set to 0 to skip them.
+    distribution_interval: 10
